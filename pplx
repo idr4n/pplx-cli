@@ -208,6 +208,30 @@ def render_markdown(text: str, use_glow: bool = True) -> None:
         print(text)
 
 
+def format_citations(search_results: Optional[List[dict]]) -> str:
+    """Format search results/citations as a markdown list"""
+    if not search_results or len(search_results) == 0:
+        return ""
+
+    lines = ["\n## 📚 Sources\n"]
+    for i, result in enumerate(search_results, 1):
+        title = result.get("title", "Untitled")
+        url = result.get("url", "")
+        # Some responses may include date
+        date = result.get("date", "")
+
+        if date:
+            lines.append(f"[{i}] **{title}** ({date})")
+        else:
+            lines.append(f"[{i}] **{title}**")
+
+        if url:
+            lines.append(f"    {url}")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
 class ConversationManager:
     def __init__(self, session_file: Path, use_llama: bool = False):
         self.session_file = session_file
@@ -409,6 +433,16 @@ class ConversationManager:
 
             print("\n")
             render_markdown(assistant_message or "")
+
+            # Display citations if available
+            search_results = getattr(response, "search_results", None) or getattr(
+                response, "citations", None
+            )
+            if search_results:
+                citations_text = format_citations(search_results)
+                if citations_text:
+                    render_markdown(citations_text)
+
             print()
             print(f"📄 Analyzed: {file_names}")
 
@@ -474,6 +508,16 @@ class ConversationManager:
 
             print("\n")
             render_markdown(assistant_message or "")
+
+            # Display citations if available
+            search_results = getattr(response, "search_results", None) or getattr(
+                response, "citations", None
+            )
+            if search_results:
+                citations_text = format_citations(search_results)
+                if citations_text:
+                    render_markdown(citations_text)
+
             print()
 
             msg_count = len([m for m in history if m["role"] in ["user", "assistant"]])
@@ -533,6 +577,16 @@ class ConversationManager:
 
             print("\n")
             render_markdown(assistant_message or "")
+
+            # Display citations if available
+            search_results = getattr(response, "search_results", None) or getattr(
+                response, "citations", None
+            )
+            if search_results:
+                citations_text = format_citations(search_results)
+                if citations_text:
+                    render_markdown(citations_text)
+
             print()
 
             msg_count = len(
