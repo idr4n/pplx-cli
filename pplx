@@ -7,7 +7,12 @@ Usage:
     pplx --continue "Your question"                # Continue conversation
     pplx file.pdf "Question about this file"       # Analyze file
     pplx file1.pdf file2.py "Compare these"        # Multiple files
+    pplx file.pdf -e                               # Write query in $EDITOR about file
     pplx --clear                                   # Clear history
+    pplx -y                                        # Copy last message to clipboard
+    pplx -Y                                        # Copy conversation to clipboard
+    pplx -E                                        # View conversation in $EDITOR
+    pplx -e                                        # Write query in $EDITOR
 """
 
 import argparse
@@ -15,6 +20,8 @@ import json
 import os
 import base64
 import mimetypes
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Optional, List
 from openai import OpenAI
@@ -32,6 +39,7 @@ except ImportError:
 
 API_KEY = os.getenv("PERPLEXITY_API_KEY", "INSERT_YOUR_API_KEY_HERE")
 SESSION_FILE = Path.home() / ".pplx_session.json"
+ARCHIVE_DIR = Path.home() / ".pplx_archive"
 MODEL = "sonar-pro"
 TOKEN_LIMIT = 3000
 MAX_FILE_SIZE = 50 * 1024 * 1024  # 50MB
@@ -92,6 +100,82 @@ TEXT_EXTENSIONS = {
     ".gitignore",
     ".dockerfile",
 }
+
+
+def copy_to_clipboard(text: str) -> bool:
+    """Copy text to clipboard using available tool"""
+    # Try common clipboard tools in order of preference
+    clipboard_tools = [
+        ["wl-copy"],  # Wayland
+        ["xclip", "-selection", "clipboard"],  # X11
+        ["xsel", "--clipboard", "--input"],  # X11 alternative
+    ]
+
+    for tool in clipboard_tools:
+        try:
+            result = subprocess.run(
+                tool,
+                input=text.encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5,
+            )
+            if result.returncode == 0:
+                return True
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            continue
+
+    return False
+
+
+def open_in_editor(content: str = "", readonly: bool = False) -> Optional[str]:
+    """Open content in $EDITOR and return edited content"""
+    editor = os.getenv("EDITOR", "nano")
+
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".txt", delete=False, encoding="utf-8"
+    ) as f:
+        f.write(content)
+        temp_path = f.name
+
+    try:
+        # Open editor
+        subprocess.run([editor, temp_path], check=True)
+
+        # Read back content
+        with open(temp_path, "r", encoding="utf-8") as f:
+            edited_content = f.read()
+
+        return edited_content
+
+    except subprocess.CalledProcessError:
+        print(f"❌ Error opening editor: {editor}")
+        return None
+    finally:
+        # Clean up temp file
+        Path(temp_path).unlink(missing_ok=True)
+
+
+def format_conversation(messages: list[dict[str, str]]) -> str:
+    """Format conversation history as readable text"""
+    lines = []
+    for msg in messages:
+        role = msg.get("role", "")
+        content = msg.get("content", "")
+
+        # Skip system messages in output
+        if role == "system":
+            continue
+
+        # Format user and assistant messages
+        if role == "user":
+            lines.append(f"User: {content}")
+        elif role == "assistant":
+            lines.append(f"Assistant: {content}")
+
+        lines.append("")  # Empty line between messages
+
+    return "\n".join(lines).strip()
 
 
 class ConversationManager:
@@ -198,6 +282,37 @@ class ConversationManager:
             self.session_file.unlink()
         print("✓ Conversation history cleared")
 
+    def archive_conversation(self) -> None:
+        """Archive current conversation with timestamp"""
+        if not self.session_file.exists():
+            return
+
+        history = self.load_history()
+        if (
+            not history
+            or len([m for m in history if m["role"] in ["user", "assistant"]]) == 0
+        ):
+            # No meaningful conversation to archive
+            return
+
+        from datetime import datetime
+
+        # Create archive directory if it doesn't exist
+        ARCHIVE_DIR.mkdir(exist_ok=True)
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        archive_file = ARCHIVE_DIR / f"session_{timestamp}.json"
+
+        # Copy current session to archive
+        import shutil
+
+        shutil.copy2(self.session_file, archive_file)
+
+        msg_count = len([m for m in history if m["role"] in ["user", "assistant"]])
+        print(
+            f"📦 Archived previous conversation ({msg_count // 2} exchanges) → {archive_file}"
+        )
+
     def chat_with_files(self, user_message: str, file_paths: List[Path]) -> None:
         """Chat with one or more files"""
         print(f"🔍 Processing {len(file_paths)} file(s)...", end="\r")
@@ -264,6 +379,25 @@ class ConversationManager:
             file_names = ", ".join(f.name for f in file_paths)
             print(f"📄 Analyzed: {file_names}")
 
+            # Save to history (simplified for readability - no base64 data)
+            history = self.load_history()
+            if not history:
+                history = [
+                    {
+                        "role": "system",
+                        "content": "You are a helpful assistant. Analyze the provided document(s) and answer questions about them.",
+                    }
+                ]
+
+            # Save user message with file references (not base64 data)
+            user_history_msg = f"{user_message}\n\n[Attached files: {file_names}]"
+            history.append({"role": "user", "content": user_history_msg})
+
+            if assistant_message:
+                history.append({"role": "assistant", "content": assistant_message})
+
+            self.save_history(history)
+
         except Exception as e:
             print(f"\n❌ Error: {e}")
 
@@ -277,6 +411,8 @@ class ConversationManager:
                 print("⚠ No previous conversation. Starting fresh.\n")
                 history = []
         else:
+            # Archive existing conversation before starting fresh
+            self.archive_conversation()
             history = []
 
         if not history:
@@ -324,6 +460,8 @@ class ConversationManager:
             return
 
         if not continue_conversation:
+            # Archive existing conversation before starting fresh
+            self.archive_conversation()
             self.memory = ChatSummaryMemoryBuffer.from_defaults(
                 token_limit=TOKEN_LIMIT, chat_store_key="conversation"
             )
@@ -385,6 +523,60 @@ class ConversationManager:
         else:
             self.chat_simple(user_message, continue_conversation)
 
+    def copy_last_message(self) -> None:
+        """Copy last assistant message to clipboard"""
+        history = self.load_history()
+        if not history:
+            print("❌ No conversation history found")
+            return
+
+        # Find last assistant message
+        last_assistant_msg = None
+        for msg in reversed(history):
+            if msg.get("role") == "assistant":
+                last_assistant_msg = msg.get("content", "")
+                break
+
+        if not last_assistant_msg:
+            print("❌ No assistant messages found in history")
+            return
+
+        if copy_to_clipboard(last_assistant_msg):
+            print("✓ Last message copied to clipboard")
+        else:
+            print("❌ Failed to copy to clipboard. Install xclip, xsel, or wl-copy")
+
+    def copy_conversation(self) -> None:
+        """Copy entire conversation to clipboard"""
+        history = self.load_history()
+        if not history:
+            print("❌ No conversation history found")
+            return
+
+        formatted = format_conversation(history)
+        if copy_to_clipboard(formatted):
+            msg_count = len([m for m in history if m["role"] in ["user", "assistant"]])
+            print(f"✓ Conversation copied to clipboard ({msg_count // 2} exchanges)")
+        else:
+            print("❌ Failed to copy to clipboard. Install xclip, xsel, or wl-copy")
+
+    def edit_conversation(self) -> None:
+        """Open conversation in $EDITOR"""
+        history = self.load_history()
+        if not history:
+            print("❌ No conversation history found")
+            return
+
+        formatted = format_conversation(history)
+        editor = os.getenv("EDITOR", "nano")
+        print(f"📝 Opening conversation in {editor}...")
+
+        result = open_in_editor(formatted, readonly=False)
+        if result:
+            print("✓ Editor closed")
+        else:
+            print("❌ Error opening editor")
+
 
 def parse_arguments():
     """Parse command line arguments with flexible file support"""
@@ -396,24 +588,29 @@ Examples:
   # Normal conversation
   %(prog)s "What is quantum computing?"
   %(prog)s -c "Tell me more"
-  
+
   # Analyze files (last argument is the question in quotes)
   %(prog)s paper.pdf "Summarize this paper"
   %(prog)s script.py "Explain this code"
-  %(prog)s config.toml "What does this config do?"
-  
+  %(prog)s screenshot.png "What's in this image?"
+
   # Multiple files (any file type)
   %(prog)s main.py utils.py "How do these modules work together?"
-  %(prog)s paper.pdf notes.txt code.rs "What are the main points?"
-  
-  # With memory management
-  %(prog)s --llama -c "Explain more"
-  
+  %(prog)s diagram.png code.rs "How does this relate to the code?"
+
+  # Clipboard and editor features
+  %(prog)s -y                             # Copy last response
+  %(prog)s -Y                             # Copy entire conversation
+  %(prog)s -E                             # View conversation in $EDITOR
+  %(prog)s -e                             # Write query in $EDITOR
+  %(prog)s -e -c                          # Edit query + continue conversation
+  %(prog)s file.pdf -e                    # Write query in $EDITOR about file
+
   # Clear history
   %(prog)s --clear
-  
-Supported: PDF, DOC, DOCX, TXT, RTF, code files (.py, .js, .rs, etc.), 
-           CSV, JSON, MD, and more (max 50MB each)
+
+Supported: PDF, DOC, DOCX, TXT, RTF, images (PNG, JPEG, GIF, WEBP),
+           code files (.py, .js, .rs, etc.), CSV, JSON, MD (max 50MB each)
         """,
     )
 
@@ -442,6 +639,30 @@ Supported: PDF, DOC, DOCX, TXT, RTF, code files (.py, .js, .rs, etc.),
         type=Path,
         help="Session file location",
     )
+    parser.add_argument(
+        "-y",
+        "--copy-last",
+        action="store_true",
+        help="Copy last assistant message to clipboard",
+    )
+    parser.add_argument(
+        "-Y",
+        "--copy-all",
+        action="store_true",
+        help="Copy entire conversation to clipboard",
+    )
+    parser.add_argument(
+        "-E",
+        "--edit-conversation",
+        action="store_true",
+        help="Open conversation in $EDITOR",
+    )
+    parser.add_argument(
+        "-e",
+        "--edit-query",
+        action="store_true",
+        help="Write query in $EDITOR instead of command line",
+    )
 
     return parser
 
@@ -452,15 +673,24 @@ def main() -> None:
 
     manager = ConversationManager(args.session_file, use_llama=args.llama)
 
+    # Handle utility commands first
     if args.clear:
         manager.clear_history()
         return
 
-    if not args.args:
-        parser.print_help()
+    if args.copy_last:
+        manager.copy_last_message()
         return
 
-    # Parse files and question from arguments
+    if args.copy_all:
+        manager.copy_conversation()
+        return
+
+    if args.edit_conversation:
+        manager.edit_conversation()
+        return
+
+    # Parse files from arguments (works with or without --edit-query)
     files: List[Path] = []
     question: Optional[str] = None
 
@@ -473,11 +703,39 @@ def main() -> None:
             # Assume it's the question (should be last)
             question = arg
 
+    # Determine question source: editor or command line
+    if args.edit_query:
+        # Get query from editor (works with or without files)
+        editor = os.getenv("EDITOR", "nano")
+        if files:
+            file_names = ", ".join(f.name for f in files)
+            print(f"📝 Opening {editor} to write query about: {file_names}")
+        else:
+            print(f"📝 Opening {editor} to write your query...")
+
+        query = open_in_editor("# Write your query below\n\n")
+        if not query or query.strip().startswith("#"):
+            print("❌ No query provided")
+            return
+        # Remove comment lines
+        query = "\n".join(
+            line for line in query.split("\n") if not line.strip().startswith("#")
+        ).strip()
+        if not query:
+            print("❌ No query provided")
+            return
+
+        question = query
+
+    # Validate we have a question
     if not question:
-        print(
-            "❌ Error: Please provide a question (last argument, in quotes if multiple words)"
-        )
-        parser.print_help()
+        if not args.args:
+            parser.print_help()
+        else:
+            print(
+                "❌ Error: Please provide a question (last argument, in quotes if multiple words)"
+            )
+            parser.print_help()
         return
 
     # Route to appropriate handler
