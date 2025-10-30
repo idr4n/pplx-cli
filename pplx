@@ -13,6 +13,8 @@ Usage:
     pplx -Y                                        # Copy conversation to clipboard
     pplx -E                                        # View conversation in $EDITOR
     pplx -e                                        # Write query in $EDITOR
+    pplx -p                                        # Print last message (with glow)
+    pplx -P                                        # Print conversation (with glow)
 """
 
 import argparse
@@ -176,6 +178,34 @@ def format_conversation(messages: list[dict[str, str]]) -> str:
         lines.append("")  # Empty line between messages
 
     return "\n".join(lines).strip()
+
+
+def render_markdown(text: str, use_glow: bool = True) -> None:
+    """Render markdown text using glow if available, else plain print"""
+    if not use_glow:
+        print(text)
+        return
+
+    try:
+        # Try to use glow for pretty markdown rendering
+        import shutil
+
+        terminal_width = shutil.get_terminal_size().columns
+        result = subprocess.run(
+            ["glow", "-s", "dark", "-w", str(min(terminal_width, 100))],
+            input=text.encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            print(result.stdout.decode("utf-8"), end="")
+        else:
+            # Glow failed, fall back to plain print
+            print(text)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        # Glow not installed or timeout, fall back to plain print
+        print(text)
 
 
 class ConversationManager:
@@ -373,10 +403,13 @@ class ConversationManager:
             assistant_message = response.choices[0].message.content
 
             print("\033[K", end="")  # Clear line
-            print(f"\n{assistant_message}\n")
 
             # Show analyzed files
             file_names = ", ".join(f.name for f in file_paths)
+
+            print("\n")
+            render_markdown(assistant_message or "")
+            print()
             print(f"📄 Analyzed: {file_names}")
 
             # Save to history (simplified for readability - no base64 data)
@@ -439,7 +472,9 @@ class ConversationManager:
 
             self.save_history(history)
 
-            print(f"\n{assistant_message}\n")
+            print("\n")
+            render_markdown(assistant_message or "")
+            print()
 
             msg_count = len([m for m in history if m["role"] in ["user", "assistant"]])
             print(f"💬 Messages: {msg_count // 2}")
@@ -496,7 +531,9 @@ class ConversationManager:
                 all_messages, {"token_limit": TOKEN_LIMIT, "managed": True}
             )
 
-            print(f"\n{assistant_message}\n")
+            print("\n")
+            render_markdown(assistant_message or "")
+            print()
 
             msg_count = len(
                 [m for m in all_messages if m["role"] in ["user", "assistant"]]
@@ -577,6 +614,60 @@ class ConversationManager:
         else:
             print("❌ Error opening editor")
 
+    def print_last_message(self) -> None:
+        """Print last assistant message using glow"""
+        history = self.load_history()
+        if not history:
+            print("❌ No conversation history found")
+            return
+
+        # Find last assistant message
+        last_assistant_msg = None
+        for msg in reversed(history):
+            if msg.get("role") == "assistant":
+                last_assistant_msg = msg.get("content", "")
+                break
+
+        if not last_assistant_msg:
+            print("❌ No assistant messages found in history")
+            return
+
+        print("\n")
+        render_markdown(last_assistant_msg)
+        print("\n")
+
+    def print_conversation(self) -> None:
+        """Print entire conversation using glow"""
+        history = self.load_history()
+        if not history:
+            print("❌ No conversation history found")
+            return
+
+        # Format with markdown headings for better rendering
+        lines = []
+        for msg in history:
+            role = msg.get("role", "")
+            content = msg.get("content", "")
+
+            # Skip system messages in output
+            if role == "system":
+                continue
+
+            # Format user and assistant messages with markdown
+            if role == "user":
+                lines.append(f"## 👤 User\n\n{content}")
+            elif role == "assistant":
+                lines.append(f"## 🤖 Assistant\n\n{content}")
+
+            lines.append("\n---\n")  # Separator between messages
+
+        formatted = "\n".join(lines).strip()
+
+        msg_count = len([m for m in history if m["role"] in ["user", "assistant"]])
+        print(f"\n💬 Conversation History ({msg_count // 2} exchanges):\n")
+        render_markdown(formatted)
+        print("\n")
+
 
 def parse_arguments():
     """Parse command line arguments with flexible file support"""
@@ -605,6 +696,10 @@ Examples:
   %(prog)s -e                             # Write query in $EDITOR
   %(prog)s -e -c                          # Edit query + continue conversation
   %(prog)s file.pdf -e                    # Write query in $EDITOR about file
+
+  # Print with glow (pretty markdown rendering)
+  %(prog)s -p                             # Print last response
+  %(prog)s -P                             # Print entire conversation
 
   # Clear history
   %(prog)s --clear
@@ -663,6 +758,18 @@ Supported: PDF, DOC, DOCX, TXT, RTF, images (PNG, JPEG, GIF, WEBP),
         action="store_true",
         help="Write query in $EDITOR instead of command line",
     )
+    parser.add_argument(
+        "-p",
+        "--print-last",
+        action="store_true",
+        help="Print last assistant message with glow",
+    )
+    parser.add_argument(
+        "-P",
+        "--print-all",
+        action="store_true",
+        help="Print entire conversation with glow",
+    )
 
     return parser
 
@@ -688,6 +795,14 @@ def main() -> None:
 
     if args.edit_conversation:
         manager.edit_conversation()
+        return
+
+    if args.print_last:
+        manager.print_last_message()
+        return
+
+    if args.print_all:
+        manager.print_conversation()
         return
 
     # Parse files from arguments (works with or without --edit-query)
