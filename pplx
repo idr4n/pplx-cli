@@ -153,8 +153,8 @@ class ConversationManager:
         # Perplexity can handle most text-based files
         return "text/plain"
 
-    def encode_file(self, file_path: Path) -> Optional[tuple[str, str]]:
-        """Encode file to base64 and return (base64_data, mime_type)"""
+    def encode_file(self, file_path: Path) -> Optional[tuple[str, str, bool]]:
+        """Encode file to base64 and return (base64_data, mime_type, is_image)"""
         try:
             file_size = file_path.stat().st_size
 
@@ -165,11 +165,12 @@ class ConversationManager:
                 return None
 
             mime_type = self.detect_mime_type(file_path)
+            is_image = mime_type.startswith("image/")
 
             with open(file_path, "rb") as f:
                 file_bytes = f.read()
                 encoded = base64.b64encode(file_bytes).decode("utf-8")
-                return (encoded, mime_type)
+                return (encoded, mime_type, is_image)
 
         except Exception as e:
             print(f"❌ Error reading {file_path.name}: {e}")
@@ -204,22 +205,35 @@ class ConversationManager:
         # Build content array with files and text
         content = []
 
-        # Add each file as a document
+        # Add each file with appropriate format
         for file_path in file_paths:
             result = self.encode_file(file_path)
             if not result:
                 return
 
-            encoded_data, mime_type = result
-            content.append(
-                {
-                    "type": "file_url",
-                    "file_url": {
-                        "url": encoded_data,
-                    },
-                    "file_name": file_path.name,
-                }
-            )
+            encoded_data, mime_type, is_image = result
+
+            if is_image:
+                # Images use image_url with data URI format
+                content.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:{mime_type};base64,{encoded_data}",
+                        },
+                    }
+                )
+            else:
+                # Documents/code use file_url with raw base64
+                content.append(
+                    {
+                        "type": "file_url",
+                        "file_url": {
+                            "url": encoded_data,
+                        },
+                        "file_name": file_path.name,
+                    }
+                )
 
         # Add the user's question
         content.append({"type": "text", "text": user_message})
