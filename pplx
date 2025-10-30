@@ -1,0 +1,478 @@
+#!/home/iduran/Dropbox/scripts/pplx-cli/.venv/bin/python
+
+"""
+Perplexity CLI with conversation context and file support
+Usage:
+    pplx "Your question"                           # New conversation
+    pplx --continue "Your question"                # Continue conversation
+    pplx file.pdf "Question about this file"       # Analyze file
+    pplx file1.pdf file2.py "Compare these"        # Multiple files
+    pplx --clear                                   # Clear history
+"""
+
+import argparse
+import json
+import os
+import base64
+import mimetypes
+from pathlib import Path
+from typing import Any, Optional, List
+from openai import OpenAI
+
+# Optional: LlamaIndex for advanced memory management
+try:
+    from llama_index.core.memory import ChatSummaryMemoryBuffer
+    from llama_index.core.llms import ChatMessage
+
+    LLAMA_INDEX_AVAILABLE = True
+except ImportError:
+    LLAMA_INDEX_AVAILABLE = False
+    ChatSummaryMemoryBuffer = None  # type: ignore
+    ChatMessage = None  # type: ignore
+
+API_KEY = os.getenv("PERPLEXITY_API_KEY", "INSERT_YOUR_API_KEY_HERE")
+SESSION_FILE = Path.home() / ".pplx_session.json"
+MODEL = "sonar-pro"
+TOKEN_LIMIT = 3000
+MAX_FILE_SIZE = 50 * 1024 * 1024  # 50MB
+
+# Initialize mimetypes
+mimetypes.init()
+
+# Common text-based extensions that might not be in mimetypes db
+TEXT_EXTENSIONS = {
+    ".py",
+    ".js",
+    ".ts",
+    ".jsx",
+    ".tsx",
+    ".rs",
+    ".go",
+    ".java",
+    ".c",
+    ".cpp",
+    ".h",
+    ".hpp",
+    ".cs",
+    ".php",
+    ".rb",
+    ".swift",
+    ".kt",
+    ".scala",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".fish",
+    ".vim",
+    ".lua",
+    ".r",
+    ".sql",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".ini",
+    ".cfg",
+    ".conf",
+    ".md",
+    ".rst",
+    ".tex",
+    ".css",
+    ".scss",
+    ".sass",
+    ".less",
+    ".html",
+    ".xml",
+    ".svg",
+    ".json",
+    ".jsonl",
+    ".csv",
+    ".tsv",
+    ".log",
+    ".env",
+    ".gitignore",
+    ".dockerfile",
+}
+
+
+class ConversationManager:
+    def __init__(self, session_file: Path, use_llama: bool = False):
+        self.session_file = session_file
+        self.use_llama = use_llama and LLAMA_INDEX_AVAILABLE
+        self.client = OpenAI(api_key=API_KEY, base_url="https://api.perplexity.ai")
+        self.memory: Optional[Any] = None
+
+        if self.use_llama:
+            self.memory = self._init_llama_memory()
+        elif use_llama and not LLAMA_INDEX_AVAILABLE:
+            print(
+                "⚠ LlamaIndex not installed. Install with: pip install llama-index-core"
+            )
+            print("  Falling back to simple mode\n")
+
+    def _init_llama_memory(self) -> Any:
+        """Initialize LlamaIndex memory with summarization"""
+        if (
+            not LLAMA_INDEX_AVAILABLE
+            or ChatSummaryMemoryBuffer is None
+            or ChatMessage is None
+        ):
+            return None
+
+        if self.session_file.exists():
+            with open(self.session_file, "r") as f:
+                data = json.load(f)
+
+            memory = ChatSummaryMemoryBuffer.from_defaults(
+                token_limit=TOKEN_LIMIT, chat_store_key="conversation"
+            )
+
+            for msg in data.get("messages", []):
+                memory.put(ChatMessage(role=msg["role"], content=msg["content"]))
+
+            return memory
+        else:
+            return ChatSummaryMemoryBuffer.from_defaults(
+                token_limit=TOKEN_LIMIT, chat_store_key="conversation"
+            )
+
+    def detect_mime_type(self, file_path: Path) -> str:
+        """Detect MIME type for a file"""
+        suffix = file_path.suffix.lower()
+
+        # Check if it's a known text extension
+        if suffix in TEXT_EXTENSIONS:
+            return "text/plain"
+
+        # Try to guess from extension
+        mime_type, _ = mimetypes.guess_type(str(file_path))
+
+        if mime_type:
+            return mime_type
+
+        # Default to text/plain for unknown extensions
+        # Perplexity can handle most text-based files
+        return "text/plain"
+
+    def encode_file(self, file_path: Path) -> Optional[tuple[str, str]]:
+        """Encode file to base64 and return (base64_data, mime_type)"""
+        try:
+            file_size = file_path.stat().st_size
+
+            if file_size > MAX_FILE_SIZE:
+                print(
+                    f"❌ Error: {file_path.name} size ({file_size / 1024 / 1024:.1f}MB) exceeds 50MB limit"
+                )
+                return None
+
+            mime_type = self.detect_mime_type(file_path)
+
+            with open(file_path, "rb") as f:
+                file_bytes = f.read()
+                encoded = base64.b64encode(file_bytes).decode("utf-8")
+                return (encoded, mime_type)
+
+        except Exception as e:
+            print(f"❌ Error reading {file_path.name}: {e}")
+            return None
+
+    def load_history(self) -> list[dict[str, str]]:
+        """Load conversation history"""
+        if self.session_file.exists():
+            with open(self.session_file, "r") as f:
+                data = json.load(f)
+                return data.get("messages", [])
+        return []
+
+    def save_history(
+        self, history: list[dict[str, str]], metadata: Optional[dict[str, Any]] = None
+    ) -> None:
+        """Save conversation history with metadata"""
+        data = {"messages": history, "metadata": metadata or {}}
+        with open(self.session_file, "w") as f:
+            json.dump(data, f, indent=2)
+
+    def clear_history(self) -> None:
+        """Clear conversation history"""
+        if self.session_file.exists():
+            self.session_file.unlink()
+        print("✓ Conversation history cleared")
+
+    def chat_with_files(self, user_message: str, file_paths: List[Path]) -> None:
+        """Chat with one or more files"""
+        print(f"🔍 Processing {len(file_paths)} file(s)...", end="\r")
+
+        # Build content array with files and text
+        content = []
+
+        # Add each file as a document
+        for file_path in file_paths:
+            result = self.encode_file(file_path)
+            if not result:
+                return
+
+            encoded_data, mime_type = result
+            content.append(
+                {
+                    "type": "document",
+                    "source": {
+                        "type": "base64",
+                        "media_type": mime_type,
+                        "data": encoded_data,
+                    },
+                }
+            )
+
+        # Add the user's question
+        content.append({"type": "text", "text": user_message})
+
+        # Create message with file attachments
+        messages = [
+            {
+                "role": "system",
+                "content": "You are a helpful assistant. Analyze the provided document(s) and answer questions about them.",
+            },
+            {"role": "user", "content": content},
+        ]
+
+        try:
+            response = self.client.chat.completions.create(
+                model=MODEL,
+                messages=messages,  # type: ignore
+                temperature=0.2,
+                max_tokens=2048,
+            )
+
+            assistant_message = response.choices[0].message.content
+
+            print("\033[K", end="")  # Clear line
+            print(f"\n{assistant_message}\n")
+
+            # Show analyzed files
+            file_names = ", ".join(f.name for f in file_paths)
+            print(f"📄 Analyzed: {file_names}")
+
+        except Exception as e:
+            print(f"\n❌ Error: {e}")
+
+    def chat_simple(
+        self, user_message: str, continue_conversation: bool = False
+    ) -> None:
+        """Simple chat without LlamaIndex"""
+        if continue_conversation:
+            history = self.load_history()
+            if not history:
+                print("⚠ No previous conversation. Starting fresh.\n")
+                history = []
+        else:
+            history = []
+
+        if not history:
+            history.append(
+                {
+                    "role": "system",
+                    "content": "You are a helpful assistant. Be concise and precise.",
+                }
+            )
+
+        history.append({"role": "user", "content": user_message})
+
+        try:
+            response = self.client.chat.completions.create(
+                model=MODEL,
+                messages=history,  # type: ignore
+                temperature=0.2,
+                max_tokens=1024,
+            )
+
+            assistant_message = response.choices[0].message.content
+            if assistant_message:
+                history.append({"role": "assistant", "content": assistant_message})
+
+            self.save_history(history)
+
+            print(f"\n{assistant_message}\n")
+
+            msg_count = len([m for m in history if m["role"] in ["user", "assistant"]])
+            print(f"💬 Messages: {msg_count // 2}")
+
+        except Exception as e:
+            print(f"❌ Error: {e}")
+
+    def chat_llama(
+        self, user_message: str, continue_conversation: bool = False
+    ) -> None:
+        """Advanced chat with LlamaIndex memory management"""
+        if (
+            not LLAMA_INDEX_AVAILABLE
+            or ChatSummaryMemoryBuffer is None
+            or ChatMessage is None
+        ):
+            print("❌ LlamaIndex not available")
+            return
+
+        if not continue_conversation:
+            self.memory = ChatSummaryMemoryBuffer.from_defaults(
+                token_limit=TOKEN_LIMIT, chat_store_key="conversation"
+            )
+
+        if self.memory is None:
+            print("❌ Memory not initialized")
+            return
+
+        self.memory.put(ChatMessage(role="user", content=user_message))
+
+        messages = self.memory.get()
+        messages_dict = [{"role": m.role, "content": m.content} for m in messages]
+
+        try:
+            response = self.client.chat.completions.create(
+                model=MODEL,
+                messages=messages_dict,  # type: ignore
+                temperature=0.2,
+                max_tokens=1024,
+            )
+
+            assistant_message = response.choices[0].message.content
+            if assistant_message:
+                self.memory.put(
+                    ChatMessage(role="assistant", content=assistant_message)
+                )
+
+            all_messages = [
+                {"role": m.role, "content": m.content} for m in self.memory.get_all()
+            ]
+            self.save_history(
+                all_messages, {"token_limit": TOKEN_LIMIT, "managed": True}
+            )
+
+            print(f"\n{assistant_message}\n")
+
+            msg_count = len(
+                [m for m in all_messages if m["role"] in ["user", "assistant"]]
+            )
+            print(f"💬 Messages: {msg_count // 2} | 🧠 Memory-managed")
+
+        except Exception as e:
+            print(f"❌ Error: {e}")
+
+    def chat(
+        self,
+        user_message: str,
+        continue_conversation: bool = False,
+        file_paths: Optional[List[Path]] = None,
+    ) -> None:
+        """Route to appropriate chat method"""
+        print("🔍 Processing...", end="\r")
+        print("\033[K", end="")
+
+        if file_paths:
+            self.chat_with_files(user_message, file_paths)
+        elif self.use_llama:
+            self.chat_llama(user_message, continue_conversation)
+        else:
+            self.chat_simple(user_message, continue_conversation)
+
+
+def parse_arguments():
+    """Parse command line arguments with flexible file support"""
+    parser = argparse.ArgumentParser(
+        description="Perplexity CLI with context management and file support",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  # Normal conversation
+  %(prog)s "What is quantum computing?"
+  %(prog)s -c "Tell me more"
+  
+  # Analyze files (last argument is the question in quotes)
+  %(prog)s paper.pdf "Summarize this paper"
+  %(prog)s script.py "Explain this code"
+  %(prog)s config.toml "What does this config do?"
+  
+  # Multiple files (any file type)
+  %(prog)s main.py utils.py "How do these modules work together?"
+  %(prog)s paper.pdf notes.txt code.rs "What are the main points?"
+  
+  # With memory management
+  %(prog)s --llama -c "Explain more"
+  
+  # Clear history
+  %(prog)s --clear
+  
+Supported: PDF, DOC, DOCX, TXT, RTF, code files (.py, .js, .rs, etc.), 
+           CSV, JSON, MD, and more (max 50MB each)
+        """,
+    )
+
+    parser.add_argument(
+        "args",
+        nargs="*",
+        help="Files and question (question should be last, in quotes)",
+    )
+    parser.add_argument(
+        "-c",
+        "--continue",
+        dest="continue_conv",
+        action="store_true",
+        help="Continue previous conversation",
+    )
+    parser.add_argument(
+        "--clear", action="store_true", help="Clear conversation history"
+    )
+    parser.add_argument(
+        "--llama", action="store_true", help="Use LlamaIndex memory management"
+    )
+    parser.add_argument(
+        "-s",
+        "--session-file",
+        default=SESSION_FILE,
+        type=Path,
+        help="Session file location",
+    )
+
+    return parser
+
+
+def main() -> None:
+    parser = parse_arguments()
+    args = parser.parse_args()
+
+    manager = ConversationManager(args.session_file, use_llama=args.llama)
+
+    if args.clear:
+        manager.clear_history()
+        return
+
+    if not args.args:
+        parser.print_help()
+        return
+
+    # Parse files and question from arguments
+    files: List[Path] = []
+    question: Optional[str] = None
+
+    for arg in args.args:
+        path = Path(arg)
+        # Check if it's a file that exists
+        if path.exists() and path.is_file():
+            files.append(path)
+        else:
+            # Assume it's the question (should be last)
+            question = arg
+
+    if not question:
+        print(
+            "❌ Error: Please provide a question (last argument, in quotes if multiple words)"
+        )
+        parser.print_help()
+        return
+
+    # Route to appropriate handler
+    if files:
+        manager.chat(question, file_paths=files)
+    else:
+        manager.chat(question, continue_conversation=args.continue_conv)
+
+
+if __name__ == "__main__":
+    main()
